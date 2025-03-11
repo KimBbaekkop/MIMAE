@@ -43,6 +43,8 @@ class ADDdataset(SubjectsDataset):  # 🔹 SubjectsDataset을 상속받아야 To
         
         return subject
 
+
+
 class ADDdataset2D(Dataset):  
     def __init__(self, data_df, img_dir='/', disable= False):
         self.data_df = data_df
@@ -83,7 +85,7 @@ class ADDdataset2D(Dataset):
 
 
 
-class ADDdataset1(SubjectsDataset):  # 🔹 SubjectsDataset 유지
+class ADDdataset_lazy(SubjectsDataset):  # 🔹 SubjectsDataset 유지
     def __init__(self, data_df, transform=None, img_dir='/'):
         self.data_df = data_df
         self.transform = transform

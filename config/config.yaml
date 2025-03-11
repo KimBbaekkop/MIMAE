@@ -6,13 +6,13 @@ train:
   min_lr: 5.0e-5
   gradient_accumulation_steps: 1
   save_checkpoint_every: 100
-  eval_every: 10
+  eval_every: 10              #Not use now(logging per epoch)
 
 model:
-  name: "Pretrained2dViT"
+  name: "Feature3DCNNCLS"
 
 data:
-  data_info: "/data/data3/filtered_subjects.csv"
+  data_info: "/data/data3/1-28002_n_24172.csv"
   data_path: "/data/data3/ADDetection_nonlinear"
 
   num_workers: 6
@@ -21,4 +21,4 @@ experiment:
   seed: 19990830
   mixed_precision: "fp16"  # "no" | "fp16" | "bf16"
   log_dir: "/data/jhbak_exp/logs"
-  run_name: "Pretrained2dViT_clean"
+  run_name: "Feature3DCNNCLS"

@@ -13,13 +13,17 @@ from datasets import *
 from sklearn.model_selection import GroupShuffleSplit
 import pandas as pd
 from torchio import SubjectsDataset, SubjectsLoader
-from sklearn.metrics import accuracy_score
-from sklearn.metrics import classification_report, f1_score, precision_score, recall_score
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 import importlib
 from models.model import *
 import math
 from torch.utils.data import DataLoader
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.metrics import accuracy_score, f1_score, classification_report, confusion_matrix
+import numpy as np
+import os
+
 def get_model(model_name, module_name="models.model"):
     try:
         module = importlib.import_module(module_name)
@@ -295,13 +299,12 @@ class Trainer:
                 y_true.extend(labels.cpu().numpy())
                 y_pred.extend(predictions.cpu().numpy())
 
-
-        # 🔥 전체 Accuracy, Macro/Weighted F1-score 계산
+        # 전체 Accuracy, Macro/Weighted F1-score 계산
         accuracy = accuracy_score(y_true, y_pred)
         macro_f1 = f1_score(y_true, y_pred, average='macro')
         weighted_f1 = f1_score(y_true, y_pred, average='weighted')
 
-        # 🔥 Per-class metrics 계산
+        # Per-class metrics 계산
         class_report = classification_report(y_true, y_pred, target_names=["CN", "MCI", "Dementia"], output_dict=True)
 
         log_message = (
@@ -312,7 +315,7 @@ class Trainer:
         )
 
         for class_name, metrics in class_report.items():
-            if class_name in ["CN", "MCI", "Dementia"]:  # 🔹 클래스 이름 필터링
+            if class_name in ["CN", "MCI", "Dementia"]:
                 class_metrics = (
                     f"{class_name}:\n"
                     f"  Precision: {metrics['precision']:.4f}\n"
@@ -325,14 +328,31 @@ class Trainer:
         # 콘솔에 출력
         self.accelerator.print(log_message)
 
-        # 🔥 결과를 txt 파일로 저장
+        # 결과를 txt 파일로 저장
         with open(os.path.join(self.results_folder,"inference_results.txt"), "w", encoding="utf-8") as f:
             f.write(log_message)
 
-        # 🔥 TensorBoard에도 기록
+        # Confusion Matrix 계산 및 시각화
+        cm = confusion_matrix(y_true, y_pred)
+        class_names = ["CN", "MCI", "Dementia"]
+
+        plt.figure(figsize=(8,6))
+        sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', xticklabels=class_names, yticklabels=class_names)
+        plt.ylabel('Actual')
+        plt.xlabel('Predicted')
+        plt.title('Confusion Matrix')
+
+        confusion_path = os.path.join(self.results_folder, "confusion_matrix.png")
+        plt.savefig(confusion_path)
+        plt.close()
+
+        # Confusion matrix 이미지를 로드하여 accelerator로 TensorBoard에 기록
+        # confusion_image = Image.open(confusion_path)
+
         if self.accelerator.is_main_process:
             self.accelerator.log({
                 "Acc/test_accuracy": accuracy,
                 "Acc/macro_f1": macro_f1,
-                "Acc/weighted_f1": weighted_f1
+                "Acc/weighted_f1": weighted_f1,
             }, step=self.step)
+

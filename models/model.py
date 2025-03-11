@@ -231,8 +231,6 @@ class ViTwith3Dembedding(nn.Module):
         logits = self.classifier(cls_token_output)
         return logits
 
-
-
     
 # 3D pooling feature to pretrained ViT
 class Pretrained2dViT(nn.Module):
