@@ -1,0 +1,263 @@
+from transformers import AutoFeatureExtractor
+from transformers import AutoConfig, ViTConfig, AutoModelForImageClassification
+from functools import partial
+from itertools import repeat
+import numpy as np
+from transformers import AutoModel, AutoConfig
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class ViT3D_CLS_NoPosv2(nn.Module):
+    def __init__(self, in_dim=128, num_tokens=8*8*8, num_layers=6, num_heads=8, hidden_dim=256, dropout=0.1, attn_dropout=0.1):
+        """
+        in_dim: 각 토큰의 차원 (CNN의 채널 수)
+        num_tokens: spatial token의 개수 (8*8*8 = 512)
+        """
+        super(ViT3D_CLS_NoPosv2, self).__init__()
+        self.num_tokens = num_tokens  # 512
+        self.token_dim = in_dim       # 128
+        
+        # learnable CLS token (1, 1, 128)
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, in_dim))
+        nn.init.trunc_normal_(self.cls_token, std=0.02)
+        
+        encoder_layer = nn.TransformerEncoderLayer(d_model=in_dim, nhead=num_heads,
+                                                   dim_feedforward=hidden_dim, dropout=dropout,
+                                                   activation='gelu',
+                                                   batch_first=True)
+        
+        # Fix: Apply attention dropout correctly
+        encoder_layer.self_attn = nn.MultiheadAttention(embed_dim=in_dim, num_heads=num_heads,
+                                                        dropout=attn_dropout, batch_first=True)
+        
+        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+        
+    def forward(self, x):
+        # x: (B, 128, 8, 8, 8)
+        B, C, D, H, W = x.shape
+        # flatten spatial dimensions: (B, 128, 512)
+        tokens = x.view(B, C, D * H * W)
+        # Permute to (B, 512, 128)
+        tokens = tokens.permute(0, 2, 1)
+        
+        # expand CLS token for each batch: (B, 1, 128)
+        cls_tokens = self.cls_token.expand(B, -1, -1)
+        # concatenate CLS token at the beginning: (B, 513, 128)
+        tokens = torch.cat((cls_tokens, tokens), dim=1)
+        
+        # Transformer expects shape (B, S, C)
+        tokens = self.transformer(tokens)
+        
+        # CLS token is the first token
+        cls_output = tokens[:, 0, :]  # (B, 128)
+        return cls_output
+
+class Feature3DCNN(nn.Module):
+    def __init__(self, in_channels, feature_vector_size=128 * 8 * 8 * 8):
+        super(Feature3DCNN, self).__init__()
+        # Layer 1: 입력 (B, 1, 180, 220, 180) -> (B, 32, 90, 110, 90)
+        self.layer1 = nn.Sequential(
+            nn.Conv3d(in_channels, 32, kernel_size=3, stride=1, padding=1),
+            nn.BatchNorm3d(32),
+            nn.ReLU(),
+            nn.MaxPool3d(kernel_size=2, stride=2)
+        )
+        # Layer 2: (B, 32, 90, 110, 90) -> (B, 64, 45, 55, 45)
+        self.layer2 = nn.Sequential(
+            nn.Conv3d(32, 64, kernel_size=3, stride=1, padding=1),
+            nn.BatchNorm3d(64),
+            nn.ReLU(),
+            nn.MaxPool3d(kernel_size=2, stride=2)
+        )
+        # Layer 3: (B, 64, 45, 55, 45) -> (B, 128, 23, 28, 23) (대략)
+        self.layer3 = nn.Sequential(
+            nn.Conv3d(64, 128, kernel_size=3, stride=1, padding=1),
+            nn.BatchNorm3d(128),
+            nn.ReLU(),
+            nn.MaxPool3d(kernel_size=2, stride=2)
+        )
+        # Adaptive Pooling: feature map을 정육면체 (8, 8, 8)로 강제 조정
+        self.adaptive_pool = nn.AdaptiveAvgPool3d((8, 8, 8))
+        # Spatial positional embedding: (1, 1, 8, 8, 8) shape으로 채널 독립적으로 적용
+        self.pos_embedding = nn.Parameter(torch.zeros(1, 1, 8, 8, 8))
+        nn.init.trunc_normal_(self.pos_embedding, std=0.02)
+        
+        self.feature_vector_size = feature_vector_size
+
+    def forward(self, x):
+        out = self.layer1(x)
+        out = self.layer2(out)
+        out = self.layer3(out)
+        out = self.adaptive_pool(out)  # 결과: (B, 128, 8, 8, 8)
+        # Spatial positional encoding 추가: pos_embedding shape은 (1,1,8,8,8) -> 브로드캐스트
+        out = out + self.pos_embedding
+        # Flatten하여 feature vector로 변환
+        return out
+
+
+#CNN + ViT(dropout)
+class CNN_ViT_3D_Classifier_drop(nn.Module):
+    def __init__(self, in_channels=1, num_classes=3, num_vit_layers=4, num_vit_heads=8, 
+                 vit_hidden_dim=256, vit_dropout=0.2, attn_dropout=0.0, classifier_dropout=0.2):
+        super(CNN_ViT_3D_Classifier_drop, self).__init__()
+        
+        self.cnn = Feature3DCNN(in_channels=in_channels)
+        
+        self.vit = ViT3D_CLS_NoPosv2(
+            in_dim=128, num_tokens=8*8*8,
+            num_layers=num_vit_layers,
+            num_heads=num_vit_heads,
+            hidden_dim=vit_hidden_dim,
+            dropout=vit_dropout,  # FFN dropout
+            attn_dropout=attn_dropout  # Attention dropout 추가
+        )
+        
+        # 분류 head: CLS 토큰을 이용해 3-class 예측
+        self.dropout = nn.Dropout(classifier_dropout)  # 분류기 dropout 추가
+        self.classifier = nn.Linear(128, num_classes)
+        
+    def forward(self, x):
+        # CNN: (B, 1, 180, 220, 180) -> (B, 128, 8, 8, 8)
+        features = self.cnn(x)
+        
+        # ViT: CLS 토큰 출력 (B, 128)
+        cls_feature = self.vit(features)
+        
+        # Dropout 적용 후 분류 logits: (B, 3)
+        logits = self.classifier(self.dropout(cls_feature))
+        return logits
+    
+    def add_classifier(self):
+        if self.classifier is None:
+            self.classifier = nn.Linear(128, self.num_classes).to(next(self.parameters()).device)
+    
+    def classify(self, x):
+        # CNN: (B, 1, 180, 220, 180) -> (B, 128, 8, 8, 8)
+        features = self.cnn(x)
+        
+        # ViT: CLS 토큰 출력 (B, 128)
+        cls_feature = self.vit(features)
+        
+        # Dropout 적용 후 분류 logits: (B, 3)
+        logits = self.classifier(self.dropout(cls_feature))
+        return logits, cls_feature
+    
+
+#only CNN
+class Feature3DCNNCLS(nn.Module):
+    def __init__(self, in_channels=1, num_classes=3, feature_vector_size=128 * 8 * 8 * 8):
+        super(Feature3DCNNCLS, self).__init__()
+        # Layer 1: (B, 1, 64, 64, 64) -> (B, 32, 32, 32, 32)
+        self.layer1 = nn.Sequential(
+            nn.Conv3d(in_channels, 32, kernel_size=3, stride=1, padding=1),
+            nn.BatchNorm3d(32),
+            nn.ReLU(),
+            nn.MaxPool3d(kernel_size=2, stride=2)
+        )
+        # Layer 2: (B, 32, 32, 32, 32) -> (B, 64, 16, 16, 16)
+        self.layer2 = nn.Sequential(
+            nn.Conv3d(32, 64, kernel_size=3, stride=1, padding=1),
+            nn.BatchNorm3d(64),
+            nn.ReLU(),
+            nn.MaxPool3d(kernel_size=2, stride=2)
+        )
+        # Layer 3: (B, 64, 16, 16, 16) -> (B, 128, 8, 8, 8)
+        self.layer3 = nn.Sequential(
+            nn.Conv3d(64, 128, kernel_size=3, stride=1, padding=1),
+            nn.BatchNorm3d(128),
+            nn.ReLU(),
+            nn.MaxPool3d(kernel_size=2, stride=2)
+        )
+        # Adaptive Pooling 유지
+        # self.adaptive_pool = nn.AdaptiveAvgPool3d((8, 8, 8))
+        # Spatial positional embedding 추가
+        self.pos_embedding = nn.Parameter(torch.zeros(1, 1, 8, 8, 8))
+        nn.init.trunc_normal_(self.pos_embedding, std=0.02)
+        
+        # Classifier 추가
+        self.fc = nn.Sequential(
+            nn.Linear(feature_vector_size, 512),
+            nn.ReLU(),
+            nn.Dropout(0.5),
+            nn.Linear(512, num_classes)
+        )
+
+    def forward(self, x):
+        out = self.layer1(x)
+        out = self.layer2(out)
+        out = self.layer3(out)
+        # out = self.adaptive_pool(out)  # 결과: (B, 128, 8, 8, 8)
+        # Spatial positional encoding 추가
+        out = out + self.pos_embedding
+        # Flatten하여 feature vector로 변환
+        out = out.view(out.size(0), -1)  # (B, feature_vector_size)
+        out = self.fc(out)  # (B, num_classes)
+        return out
+
+
+from transformers import AutoModel, AutoConfig
+import torch.nn as nn
+import torch
+
+class ViTwith3Dembedding(nn.Module):
+    def __init__(self, num_classes=3):
+        super(ViTwith3Dembedding, self).__init__()
+        model_name = "andrei-teodor/vit-base-brain-mri"
+        config = AutoConfig.from_pretrained(model_name)
+        
+        vit = AutoModel.from_pretrained(model_name, config=config)
+
+        # 🔥필요한 모듈만 선택적으로 가져오기🔥
+        self.cls_token = vit.embeddings.cls_token
+        self.position_embeddings = vit.embeddings.position_embeddings
+        self.encoder = vit.encoder
+        
+        del vit  # 나머지 모듈 전부 삭제 (pooler, patch_embeddings 등)
+
+        self.num_classes = num_classes
+        self.classifier = nn.Linear(768, num_classes)
+
+    def forward(self, x):
+        cls_token = self.cls_token.expand(x.size(0), -1, -1)
+        x = x.squeeze()
+        input_with_cls = torch.cat([cls_token, x], dim=1)
+
+        input_with_pos = input_with_cls + self.position_embeddings[:, :input_with_cls.size(1), :]
+
+        encoder_output = self.encoder(input_with_pos)
+        cls_token_output = encoder_output.last_hidden_state[:, 0]
+
+        logits = self.classifier(cls_token_output)
+        return logits
+
+
+
+    
+# 3D pooling feature to pretrained ViT
+class Pretrained2dViT(nn.Module):
+    def __init__(self, num_classes=3):
+        super(Pretrained2dViT, self).__init__()
+        model_name = "andrei-teodor/vit-base-brain-mri"
+        self.embedding = nn.Linear(64, 3)
+        config = AutoConfig.from_pretrained(model_name)
+        self.vit = AutoModel.from_pretrained(model_name, config=config)
+        self.num_classes = num_classes
+        self.classifier = nn.Linear(768, self.num_classes)
+        
+    def forward(self, x):
+        x = self.embedding(x)
+        x = x.squeeze(1)
+        x = x.permute(0, 3, 1, 2)
+        x = F.interpolate(x, size=(224, 224), mode='bilinear', align_corners=False)
+        
+        vit_output = self.vit(x)  # vit_output is a BaseModelOutputWithPooling
+        
+        # Extract the correct tensor before passing to classifier
+        if vit_output.pooler_output is not None:
+            x = vit_output.pooler_output  # Recommended for classification
+        else:
+            x = vit_output.last_hidden_state[:, 0, :]  # Use CLS token if pooler_output is None
+        
+        pred = self.classifier(x)
+        return pred
