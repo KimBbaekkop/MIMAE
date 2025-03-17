@@ -1,8 +1,8 @@
 import yaml
 import argparse
-from train import Trainer
+from train_new import Trainer
 
-def load_config(config_path="/jhbak/add/config/config.yaml"):
+def load_config(config_path=""):
     with open(config_path, "r") as f:
         return yaml.safe_load(f)
 
@@ -10,9 +10,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("-m", "--mode", type=str, default="train", choices=["train", "inference"])
     parser.add_argument("-c", "--checkpoint", type=str, default=None)
+    parser.add_argument("-d", "--config", type=str, default="/jhbak/add/config/config.yaml")
     args = parser.parse_args()
 
-    config = load_config()
+    config = load_config(args.config)
     
     if args.mode == 'inference':
         assert args.checkpoint is not None

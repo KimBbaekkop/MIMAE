@@ -99,7 +99,7 @@ class Feature3DCNN(nn.Module):
 #CNN + ViT(dropout)
 class CNN_ViT_3D_Classifier_drop(nn.Module):
     def __init__(self, in_channels=1, num_classes=3, num_vit_layers=4, num_vit_heads=8, 
-                 vit_hidden_dim=256, vit_dropout=0.2, attn_dropout=0.0, classifier_dropout=0.2):
+                 vit_hidden_dim=256, vit_dropout=0.0, attn_dropout=0.0, classifier_dropout=0.0):
         super(CNN_ViT_3D_Classifier_drop, self).__init__()
         
         self.cnn = Feature3DCNN(in_channels=in_channels)
@@ -196,9 +196,6 @@ class Feature3DCNNCLS(nn.Module):
         return out
 
 
-from transformers import AutoModel, AutoConfig
-import torch.nn as nn
-import torch
 
 class ViTwith3Dembedding(nn.Module):
     def __init__(self, num_classes=3):
@@ -259,3 +256,253 @@ class Pretrained2dViT(nn.Module):
         
         pred = self.classifier(x)
         return pred
+    
+class Custom3DCNN(nn.Module):
+    def __init__(self):
+        super(Custom3DCNN, self).__init__()
+        
+        self.conv1 = nn.Conv3d(1, 64, kernel_size=3, stride=1)
+        self.bn1 = nn.BatchNorm3d(64)
+        self.relu1 = nn.ReLU()
+        self.maxpool1 = nn.MaxPool3d(kernel_size=2, stride=2)
+        
+        self.conv2 = nn.Conv3d(64, 64, kernel_size=5, stride=1)
+        self.bn2 = nn.BatchNorm3d(64)
+        self.relu2 = nn.ReLU()
+        self.maxpool2 = nn.MaxPool3d(kernel_size=2, stride=3)
+        
+        self.conv3 = nn.Conv3d(64, 64, kernel_size=7, stride=1)
+        self.bn3 = nn.BatchNorm3d(64)
+        self.relu3 = nn.ReLU()
+        
+        self.fc1 = nn.Linear(1728, 864)
+        self.dropout1 = nn.Dropout(p=0.5)
+        self.fc2 = nn.Linear(864, 100)
+        self.dropout2 = nn.Dropout(p=0.5)
+        self.fc3 = nn.Linear(100, 3)
+        self.softmax = nn.Softmax(dim=1)
+
+    def forward(self, x):
+        out = self.maxpool1(self.relu1(self.bn1(self.conv1(x))))
+        out = self.maxpool2(self.relu2(self.bn2(self.conv2(out))))
+        out = self.relu3(self.bn3(self.conv3(out)))
+        
+        out = out.view(-1, 64*3*3*3)
+        out = self.dropout1(self.fc1(out))
+        out = self.dropout2(self.fc2(out))
+        out = self.softmax(self.fc3(out))
+        
+        return out
+    
+
+class ConvNet3D4(nn.Module):
+    """Shallow 3D CNN Model with 4 Conv-BN-MaxPool-LeakyReLU-Dropout blocks"""
+    def __init__(self, num_classes=2):
+        super(ConvNet3D4, self).__init__()
+        self.conv1 = nn.Conv3d(1, 128, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn1 = nn.InstanceNorm3d(128)
+        self.pool1 = nn.MaxPool3d(3, stride=3)
+        
+        self.conv2 = nn.Conv3d(128, 192, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn2 = nn.InstanceNorm3d(192)
+        self.pool2 = nn.MaxPool3d(3, stride=3)
+        
+        self.conv3 = nn.Conv3d(192, 256, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn3 = nn.InstanceNorm3d(256)
+        self.pool3 = nn.MaxPool3d(3, stride=3)
+        
+        self.conv4 = nn.Conv3d(256, 512, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn4 = nn.InstanceNorm3d(512)
+        self.pool4 = nn.MaxPool3d(3, stride=3)
+        
+        self.fc1 = nn.Linear(512 * 2 * 2 * 2, 512)  # Adjusted for correct flattening
+        self.fc2 = nn.Linear(512, num_classes)  # Adjusted for correct flattening
+        self.dropout = nn.Dropout3d(0.4)
+    
+    def forward(self, x):
+        x = self.dropout(F.leaky_relu(self.pool1(self.bn1(self.conv1(x))), negative_slope=0.2))
+        x = self.dropout(F.leaky_relu(self.pool2(self.bn2(self.conv2(x))), negative_slope=0.2))
+        x = self.dropout(F.leaky_relu(self.pool3(self.bn3(self.conv3(x))), negative_slope=0.2))
+        x = self.dropout(F.leaky_relu(self.pool4(self.bn4(self.conv4(x))), negative_slope=0.2))
+        x = torch.flatten(x, 1)
+        x = self.fc2(self.fc1(x))
+        return x
+
+class ConvNet3D5(nn.Module):
+    """3D CNN Model with (2,2,2) before FC layers"""
+    def __init__(self, num_classes=3):
+        super(ConvNet3D5, self).__init__()
+        self.conv1 = nn.Conv3d(1, 64, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn1 = nn.InstanceNorm3d(64)
+        self.pool1 = nn.MaxPool3d(3, stride=3)  # (64 → 32)
+
+        self.conv2 = nn.Conv3d(64, 128, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn2 = nn.InstanceNorm3d(128)
+        self.pool2 = nn.MaxPool3d(3, stride=3)  # (32 → 16)
+
+        self.conv3 = nn.Conv3d(128, 192, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn3 = nn.InstanceNorm3d(192)
+        self.pool3 = nn.MaxPool3d(3, stride=3)  # (16 → 8)
+        
+        self.fc1 = nn.Linear(192 * 2 * 2 * 2, 512)  # (256 * 2 * 2 * 2 = 2048)
+        self.fc2 = nn.Linear(512, num_classes)
+        self.dropout = nn.Dropout3d(0.4)
+
+    def forward(self, x):
+        x = self.dropout(F.leaky_relu(self.pool1(self.bn1(self.conv1(x))), negative_slope=0.2))
+        x = self.dropout(F.leaky_relu(self.pool2(self.bn2(self.conv2(x))), negative_slope=0.2))
+        x = self.dropout(F.leaky_relu(self.pool3(self.bn3(self.conv3(x))), negative_slope=0.2))
+        # x = self.dropout(F.leaky_relu(self.pool4(self.bn4(self.conv4(x))), negative_slope=0.2))
+        x = torch.flatten(x, 1)  # (2,2,2)에서 Flatten
+        x = self.fc2(self.fc1(x))
+        return x
+
+class FeatureExtractor(nn.Module):
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+        self.features = None
+
+        # Hook을 설정하여 fc1의 출력을 저장
+        def hook_fn(module, input, output):
+            self.features = output.clone().detach()
+
+        self.model.fc1.register_forward_hook(hook_fn)
+
+    def forward(self, x):
+        _ = self.model(x)  # 모델을 실행하면 fc1 feature가 hook에 저장됨
+        return self.features  # fc1 feature 반환
+
+from torch.autograd import Function
+
+class GradientReversalFunction(Function):
+    @staticmethod
+    def forward(ctx, x, lambd):
+        ctx.lambd = lambd
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return grad_output.neg() * ctx.lambd, None
+
+def grad_reverse(x, lambd=1.0):
+    return GradientReversalFunction.apply(x, lambd)
+
+class ConvNet3D5_DANN(nn.Module):
+    """3D CNN Model with Domain-Adversarial Training"""
+    def __init__(self, num_classes=3, num_domains=8):
+        super(ConvNet3D5_DANN, self).__init__()
+        
+        # Feature Extractor (기존 ConvNet3D5)
+        self.conv1 = nn.Conv3d(1, 64, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn1 = nn.InstanceNorm3d(64)
+        self.pool1 = nn.MaxPool3d(3, stride=3)
+
+        self.conv2 = nn.Conv3d(64, 128, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn2 = nn.InstanceNorm3d(128)
+        self.pool2 = nn.MaxPool3d(3, stride=3)
+
+        self.conv3 = nn.Conv3d(128, 192, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn3 = nn.InstanceNorm3d(192)
+        self.pool3 = nn.MaxPool3d(3, stride=3)
+
+        self.dropout = nn.Dropout3d(0.4)
+        self.feature_dim = 192 * 2 * 2 * 2  # Flatten 할 때의 feature 크기
+        
+        # Classifier (기존 FC layer)
+        self.fc1 = nn.Linear(self.feature_dim, 512)
+        self.fc2 = nn.Linear(512, num_classes)
+
+        # Domain Classifier 추가
+        self.domain_classifier = nn.Sequential(
+            nn.Linear(self.feature_dim, 512),
+            nn.ReLU(),
+            nn.Linear(512, num_domains)  # 두 개의 도메인 (e.g., subject A, subject B)
+        )
+
+    def forward(self, x, lambd=1.0):
+        # Feature Extractor 부분
+        x = self.dropout(F.leaky_relu(self.pool1(self.bn1(self.conv1(x))), negative_slope=0.2))
+        x = self.dropout(F.leaky_relu(self.pool2(self.bn2(self.conv2(x))), negative_slope=0.2))
+        x = self.dropout(F.leaky_relu(self.pool3(self.bn3(self.conv3(x))), negative_slope=0.2))
+        
+        x = torch.flatten(x, 1)  # Flatten
+        
+        # Classification 예측
+        class_output = self.fc2(self.fc1(x))
+
+        # Domain Classifier 예측 (GRL 적용)
+        # domain_input = grad_reverse(x, lambd)
+        domain_output = self.domain_classifier(x)
+
+        return class_output, domain_output
+
+
+    """
+    3D 볼륨용 Vision Transformer (간단 버전)
+    """
+    def __init__(self,
+                 in_channels=1,
+                 patch_size=(4,4,4),
+                 volume_size=(64,64,64),
+                 embed_dim=96,
+                 depth=4,        # Transformer 블록 개수
+                 num_heads=4,
+                 mlp_ratio=4.0,
+                 num_classes=3,
+                 dropout=0.0):
+        """
+        Args:
+            in_channels: 입력 채널(=1)
+            patch_size: 패치 사이즈 (d, h, w)
+            volume_size: 전체 볼륨 사이즈
+            embed_dim: 토큰 임베딩 차원
+            depth: Transformer 블록의 개수
+            num_heads: multi-head self-attention의 head 수
+            mlp_ratio: MLP 확장 비율
+            num_classes: 최종 분류 클래스 수
+            dropout: Dropout 비율
+        """
+        super().__init__()
+        self.patch_embed = PatchEmbedding3D(
+            in_channels=in_channels,
+            embed_dim=embed_dim,
+            patch_size=patch_size,
+            volume_size=volume_size
+        )
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
+        self.encoder_blocks = nn.ModuleList([
+            TransformerEncoderBlock(
+                embed_dim=embed_dim, 
+                num_heads=num_heads,
+                mlp_ratio=mlp_ratio,
+                dropout=dropout
+            ) for _ in range(depth)
+        ])
+        self.norm = nn.LayerNorm(embed_dim)
+        self.head = nn.Linear(embed_dim, num_classes)
+
+    def forward(self, x):
+        """
+        x: [B, 1, 64, 64, 64]
+        """
+        B = x.size(0)
+        # 패치 임베딩 + 위치 임베딩
+        x = self.patch_embed(x)  # [B, num_patches, embed_dim]
+
+        # cls_token 추가(분류용 토큰)
+        cls_token = self.cls_token.expand(B, -1, -1)  # [B, 1, embed_dim]
+        x = torch.cat([cls_token, x], dim=1)          # [B, 1 + num_patches, embed_dim]
+
+        # Transformer 인코더(여러 블록 통과)
+        for blk in self.encoder_blocks:
+            x = blk(x)
+
+        # 최종 LayerNorm
+        x = self.norm(x)
+        # cls_token만 추출
+        cls_token_final = x[:, 0]  # [B, embed_dim]
+
+        # 최종 분류
+        logits = self.head(cls_token_final)  # [B, num_classes]
+        return logits

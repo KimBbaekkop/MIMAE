@@ -1,24 +1,24 @@
 train:
-  batch_size: 256
-  valid_batch_size: 256
-  steps: 10000
+  batch_size: 2
+  valid_batch_size: 2
+  steps: 1000000
   learning_rate: 1.0e-4
-  min_lr: 5.0e-5
+  min_lr: 1.0e-5
   gradient_accumulation_steps: 1
-  save_checkpoint_every: 100
+  save_checkpoint_every: 100000
   eval_every: 10              #Not use now(logging per epoch)
 
 model:
-  name: "Feature3DCNNCLS"
+  name: "ConvNet3D5"
 
 data:
   data_info: "/data/data3/1-28002_n_24172.csv"
   data_path: "/data/data3/ADDetection_nonlinear"
-
+  data_stat: "clean"
   num_workers: 6
 
 experiment:
-  seed: 19990830
+  seed: 42
   mixed_precision: "fp16"  # "no" | "fp16" | "bf16"
-  log_dir: "/data/jhbak_exp/logs"
-  run_name: "Feature3DCNNCLS"
+  log_dir: "/data/data3/jhbak_exp"
+  run_name: "ConvNet3D5_small"

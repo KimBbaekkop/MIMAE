@@ -4,7 +4,7 @@ import os
 from torch.utils.data import Dataset
 from torchio import SubjectsDataset
 from tqdm import tqdm
-
+from sklearn.model_selection import train_test_split
 class ADDdataset(SubjectsDataset):  # 🔹 SubjectsDataset을 상속받아야 TorchIO가 인식할 수 있음
     def __init__(self, data_df, transform=None, img_dir='/', disable = False):
         self.data_df = data_df
@@ -38,11 +38,43 @@ class ADDdataset(SubjectsDataset):  # 🔹 SubjectsDataset을 상속받아야 To
         
     def __getitem__(self, idx):
         subject = super().__getitem__(idx)
-        if self.transform:
-            subject = self.transform(subject)  # 🔥 transform을 개별적으로 적용
+        # if self.transform:
+        #     subject = self.transform(subject)  # 🔥 transform을 개별적으로 적용
         
         return subject
 
+class ADDdataset_subj(tio.SubjectsDataset):  # 🔹 SubjectsDataset을 상속받아야 TorchIO가 인식할 수 있음
+    def __init__(self, data_df, transform=None, img_dir='/', disable=False):
+        self.data_df = data_df
+        self.transform = transform
+        self.img_dir = img_dir
+        subjects = []
+
+        # 🔥 tqdm 추가하여 로딩 진행률 표시
+        for idx in tqdm(range(len(data_df)), desc="Loading dataset", unit="sample", disable=disable):
+            img_path = data_df.iloc[idx]['New_Path']
+            img_path = os.path.join(self.img_dir, img_path.split('/')[-1])
+            target_dx = data_df.iloc[idx]['DX2']
+            subject_label = data_df.iloc[idx]['Subject_Label']  # 🔹 Subject_Label 추가
+            
+            target = torch.tensor([target_dx, subject_label], dtype=torch.long)  # 🔹 두 개의 레이블을 하나의 tensor로 묶음
+
+            # 🔹 .pt 파일 로드
+            try:
+                tensorname = img_path.split('/')[-1]
+                tensorname = tensorname.split('.')[0] + '.pt'
+                tensor_path = os.path.join(self.img_dir, tensorname)
+                img_tensor = torch.load(tensor_path)  # (C, H, W, D) 형식인지 확인 필요
+                img = tio.Image(tensor=img_tensor, type=tio.INTENSITY)  # 🔹 (1, D, H, W) 형식으로 변환
+            except Exception as e:
+                raise ValueError(f"Error loading image {tensor_path}: {e}")
+
+            # 🔹 TorchIO Subject 생성 (label을 (DX2, Subject_Label)로 설정)
+            subject = tio.Subject(image=img, label=target)
+            subjects.append(subject)
+
+        # 🔹 TorchIO의 SubjectsDataset 초기화
+        super().__init__(subjects)
 
 
 class ADDdataset2D(Dataset):  

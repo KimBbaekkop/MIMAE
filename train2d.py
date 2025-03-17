@@ -21,14 +21,13 @@ from torch.utils.data import DataLoader
 import matplotlib.pyplot as plt
 import seaborn as sns
 from sklearn.metrics import accuracy_score, f1_score, classification_report, confusion_matrix
-import numpy as np
-import os
+
 
 def get_model(model_name, module_name="models.model"):
     try:
         module = importlib.import_module(module_name)
         model_class = getattr(module, model_name)
-        return model_class(num_classes = 3)  # 생성자 인자는 필요에 맞게 조정
+        return model_class(num_classes = 2)  # 생성자 인자는 필요에 맞게 조정
     except (ModuleNotFoundError, AttributeError):
         raise NameError(f"Model class '{model_name}' not found in module '{module_name}'!")
 
@@ -208,7 +207,7 @@ class Trainer:
                         total_correct += (predictions == labels).sum().item()
                         total_samples += labels.size(0)
 
-                        self.accelerator.backward(loss)
+                    self.accelerator.backward(loss)
 
 
                 accelerator.clip_grad_norm_(self.model.parameters(), 1.0)
@@ -356,3 +355,90 @@ class Trainer:
                 "Acc/weighted_f1": weighted_f1,
             }, step=self.step)
 
+    def inference_2class(self):
+        test_df = self.test_df
+        self.model.eval()
+        y_true = []
+        y_pred = []
+        incorrect_indices = []
+
+        test_set = ADDdataset2D(test_df, img_dir=self.cfg['data']['data_path'])
+        test_dl = DataLoader(test_set, batch_size=self.cfg['train']['valid_batch_size'], shuffle=False, num_workers=self.cfg['data']['num_workers'])
+
+        with torch.no_grad():
+            for i, (images, labels) in enumerate(test_dl):
+                images, labels = images.to(self.device), labels.to(self.device)
+
+                outputs = self.model(images)
+                _, predictions = torch.max(outputs, 1)
+
+                y_true.extend(labels.cpu().numpy())
+                y_pred.extend(predictions.cpu().numpy())
+                
+                # 틀린 예측 저장
+                incorrect_mask = predictions != labels
+                if incorrect_mask.any():
+                    incorrect_indices.extend(test_df.iloc[i * self.cfg['train']['valid_batch_size']: (i + 1) * self.cfg['train']['valid_batch_size']][incorrect_mask.cpu().numpy()].index.tolist())
+
+        # 전체 test_df 저장
+        test_csv_path = os.path.join(self.results_folder, "test_data.csv")
+        test_df.to_csv(test_csv_path, index=False)
+
+        # 틀린 예측 instance만 저장
+        incorrect_df = test_df.loc[incorrect_indices]
+        incorrect_csv_path = os.path.join(self.results_folder, "incorrect_predictions.csv")
+        incorrect_df.to_csv(incorrect_csv_path, index=False)
+
+        # Metrics 계산
+        accuracy = accuracy_score(y_true, y_pred)
+        macro_f1 = f1_score(y_true, y_pred, average='macro')
+        weighted_f1 = f1_score(y_true, y_pred, average='weighted')
+
+        # Classification Report (CN, Dementia만 유지)
+        class_report = classification_report(y_true, y_pred, target_names=["CN", "Dementia"], output_dict=True)
+
+        log_message = (
+            f"🔍 Accuracy: {accuracy:.4f}\n"
+            f"🔍 Macro Avg F1-score: {macro_f1:.6f}\n"
+            f"🔍 Weighted Avg F1-score: {weighted_f1:.6f}\n"
+            f"\n🔹 **Per-class metrics:**\n"
+        )
+
+        for class_name, metrics in class_report.items():
+            if class_name in ["CN", "Dementia"]:
+                class_metrics = (
+                    f"{class_name}:\n"
+                    f"  Precision: {metrics['precision']:.4f}\n"
+                    f"  Recall: {metrics['recall']:.4f}\n"
+                    f"  F1-score: {metrics['f1-score']:.4f}\n"
+                    f"  Support: {metrics['support']}\n"
+                )
+                log_message += class_metrics
+
+        # 콘솔 출력
+        self.accelerator.print(log_message)
+
+        # txt 파일 저장
+        with open(os.path.join(self.results_folder, "inference_results.txt"), "w", encoding="utf-8") as f:
+            f.write(log_message)
+
+        # Confusion Matrix 계산 및 저장
+        cm = confusion_matrix(y_true, y_pred)
+        class_names = ["CN", "Dementia"]
+
+        plt.figure(figsize=(6,5))
+        sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', xticklabels=class_names, yticklabels=class_names)
+        plt.ylabel('Actual')
+        plt.xlabel('Predicted')
+        plt.title('Confusion Matrix')
+
+        confusion_path = os.path.join(self.results_folder, "confusion_matrix.png")
+        plt.savefig(confusion_path)
+        plt.close()
+
+        if self.accelerator.is_main_process:
+            self.accelerator.log({
+                "Acc/test_accuracy": accuracy,
+                "Acc/macro_f1": macro_f1,
+                "Acc/weighted_f1": weighted_f1
+            }, step=self.step)
