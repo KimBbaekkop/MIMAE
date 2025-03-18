@@ -95,42 +95,49 @@ def prepare_dataset(cfg):
     df['Acq Date'] = pd.to_datetime(df['Acq Date'])
     df['Subject_AcqDate'] = df['Subject'].astype(str) + "_" + df['Acq Date'].astype(str)
 
-    # ✅ (Subject, Acq Date) 기준으로 Train/Test Split 수행
-    unique_subject_date = df[['Subject', 'Acq Date']].drop_duplicates()
+    # ✅ Subject 단위로 Train/Test Split
+    unique_subjects = df['Subject'].drop_duplicates()
     gss = GroupShuffleSplit(test_size=0.2, random_state=cfg['experiment']['seed'])
-    train_idx, test_idx = next(gss.split(unique_subject_date, groups=unique_subject_date['Subject']))
-    train_subject_date = unique_subject_date.iloc[train_idx]
-    test_subject_date = unique_subject_date.iloc[test_idx]
+    train_idx, test_idx = next(gss.split(unique_subjects, groups=unique_subjects))
+    train_subjects = unique_subjects.iloc[train_idx]
+    test_subjects = unique_subjects.iloc[test_idx]
 
     # ✅ Train Set (Transform 포함)
-    train_df_all = df.merge(train_subject_date, on=['Subject', 'Acq Date'])
+    train_df_all = df[df['Subject'].isin(train_subjects)]
 
-    # ✅ Train/Validation Split 수행 (Subject 단위 유지)
+    # ✅ Train/Validation Split (Subject 단위 유지)
     gss_val = GroupShuffleSplit(test_size=0.2, random_state=cfg['experiment']['seed'])
-    train_idx, val_idx = next(gss_val.split(train_df_all, groups=train_df_all['Subject']))
-    train_df = train_df_all.iloc[train_idx]
-    val_df = train_df_all.iloc[val_idx]
+    unique_train_subjects = train_df_all['Subject'].drop_duplicates()
+    train_idx, val_idx = next(gss_val.split(unique_train_subjects, groups=unique_train_subjects))
+    final_train_subjects = unique_train_subjects.iloc[train_idx]
+    val_subjects = unique_train_subjects.iloc[val_idx]
 
-    # ✅ Test Set (Transform 포함)
-    test_df = df.merge(test_subject_date, on=['Subject', 'Acq Date'])
+    train_df = train_df_all[train_df_all['Subject'].isin(final_train_subjects)].reset_index(drop=True)
+    val_df = train_df_all[train_df_all['Subject'].isin(val_subjects)].reset_index(drop=True)
 
-    # ✅ "clean" 모드인 경우, 가장 긴 Description만 유지
+    # ✅ Test Set
+    test_df = df[df['Subject'].isin(test_subjects)].reset_index(drop=True)
+
+    # ✅ "clean" 모드: 가장 긴 Description만 유지
     if cfg['data']['data_stat'] == "clean":
-        # Description 길이를 기준으로 가장 긴 항목(최대 길이)을 가진 행만 선택
-        train_df['desc_len'] = train_df['Description'].astype(str).str.len()
-        val_df['desc_len'] = val_df['Description'].astype(str).str.len()
-        test_df['desc_len'] = test_df['Description'].astype(str).str.len()
+        # 각 (Subject, Acq Date) 별로 Description 길이 계산
+        for subset in [train_df, val_df, test_df]:
+            subset['desc_len'] = subset['Description'].astype(str).str.len()
 
+        # 가장 긴 Description만 남기기
         train_df = train_df.loc[train_df.groupby(['Subject', 'Acq Date'])['desc_len'].idxmax()].reset_index(drop=True)
         val_df = val_df.loc[val_df.groupby(['Subject', 'Acq Date'])['desc_len'].idxmax()].reset_index(drop=True)
         test_df = test_df.loc[test_df.groupby(['Subject', 'Acq Date'])['desc_len'].idxmax()].reset_index(drop=True)
 
-        # 사용이 끝난 컬럼 제거(선택 사항)
+        # 사용 완료된 컬럼 제거
         train_df.drop(columns='desc_len', inplace=True)
         val_df.drop(columns='desc_len', inplace=True)
         test_df.drop(columns='desc_len', inplace=True)
 
     return train_df, val_df, test_df
+
+
+
 
 def prepare_dataset2(cfg):
     # ✅ 데이터 로드
@@ -199,7 +206,11 @@ def prepare_dataset1(cfg):
 
     return train_df, val_df, test_df
 
-
+def init_weights_xavier(m):
+    if isinstance(m, nn.Conv3d) or isinstance(m, nn.Linear):
+        nn.init.xavier_uniform_(m.weight)
+        if m.bias is not None:
+            nn.init.constant_(m.bias, 0)
 
 class Trainer:
     def __init__(
@@ -223,6 +234,7 @@ class Trainer:
         self.accelerator.init_trackers(cfg['experiment']['run_name'], config=cfg_flattened)
         # ViT 모델 설정
         self.model = get_model(cfg['model']['name'])
+        self.model.apply(init_weights_xavier)
         # 옵티마이저 및 손실 함수 설정
         self.opt = optim.Adam(self.model.parameters(), lr=cfg['train']['learning_rate'], betas=adam_betas)
         self.scheduler = ReduceLROnPlateau(self.opt, mode='min', factor=0.8, patience=3, verbose=True, min_lr=cfg['train']['min_lr'])
@@ -371,17 +383,19 @@ class Trainer:
                         labels = torch.tensor(labels, dtype=torch.long)
 
                     images, labels = images.to(device), labels.to(device)
-                    # 🔥 Mixup 적용
-                    lam = np.random.beta(0.4, 0.4)  # Beta 분포로 람다 샘플링
-                    batch_size = images.size(0)
-                    index = torch.randperm(batch_size).to(device)
+                    # # 🔥 Mixup 적용
+                    # lam = np.random.beta(0.4, 0.4)  # Beta 분포로 람다 샘플링
+                    # batch_size = images.size(0)
+                    # index = torch.randperm(batch_size).to(device)
 
-                    mixed_images = lam * images + (1 - lam) * images[index, :]
-                    labels_a, labels_b = labels, labels[index]
+                    # mixed_images = lam * images + (1 - lam) * images[index, :]
+                    # labels_a, labels_b = labels, labels[index]
                     
                     with self.accelerator.autocast():
-                        outputs = self.model(mixed_images)
-                        loss = (lam * self.criterion(outputs, labels_a) + (1 - lam) * self.criterion(outputs, labels_b)) / self.gradient_accumulate_every
+                        # outputs = self.model(mixed_images)
+                        # loss = (lam * self.criterion(outputs, labels_a) + (1 - lam) * self.criterion(outputs, labels_b)) / self.gradient_accumulate_every
+                        outputs = self.model(images)
+                        loss = self.criterion(outputs, labels) / self.gradient_accumulate_every
                         total_loss += loss.item()  # 🔹 누적 Loss
 
                         # 🔥 Training Accuracy 계산

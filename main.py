@@ -27,4 +27,4 @@ if __name__ == "__main__":
     if args.mode == "train":
         trainer.train()
     else:
-        trainer.inference()
+        trainer.inference_2class()

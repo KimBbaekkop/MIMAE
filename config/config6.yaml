@@ -1,24 +1,24 @@
 train:
-  batch_size: 256
-  valid_batch_size: 256
-  steps: 2000
+  batch_size: 16
+  valid_batch_size: 16
+  steps: 70000
   learning_rate: 1.0e-4
-  min_lr: 5.0e-5
+  min_lr: 1.0e-5
   gradient_accumulation_steps: 1
-  save_checkpoint_every: 100
+  save_checkpoint_every: 100000
   eval_every: 10              #Not use now(logging per epoch)
 
 model:
-  name: "CNN_ViT_3D_Classifier_drop"
+  name: "Scratch2dViT"
 
 data:
   data_info: "/data/data3/2class_label.csv"
   data_path: "/data/data3/ADDetection_nonlinear"
-  data_stat: "clean"
+  data_stat: "Noclean"
   num_workers: 6
 
 experiment:
-  seed: 19990830
+  seed: 42
   mixed_precision: "fp16"  # "no" | "fp16" | "bf16"
-  log_dir: "/data/jhbak_exp/logs"
-  run_name: "CNN_ViT_3D_Classifier_drop_clean"
+  log_dir: "/data/data3/jhbak_exp/2class"
+  run_name: "Scratch2dViT_aug"

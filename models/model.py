@@ -7,7 +7,7 @@ from transformers import AutoModel, AutoConfig
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
+import timm
 class ViT3D_CLS_NoPosv2(nn.Module):
     def __init__(self, in_dim=128, num_tokens=8*8*8, num_layers=6, num_heads=8, hidden_dim=256, dropout=0.1, attn_dropout=0.1):
         """
@@ -437,72 +437,72 @@ class ConvNet3D5_DANN(nn.Module):
 
         return class_output, domain_output
 
+class DivNet3D(nn.Module):
+    def __init__(self, in_channels=1, num_classes=3, dropout_prob=0.5):
+        super(DivNet3D, self).__init__()
+        
+        # Convolutional Layers (Diverging filter sizes and strides)
+        self.conv1 = nn.Conv3d(in_channels, 64, kernel_size=3, stride=1, padding=1)  # 64x64x64
+        self.pool1 = nn.MaxPool3d(kernel_size=2, stride=1)                           # 63x63x63
 
-    """
-    3D 볼륨용 Vision Transformer (간단 버전)
-    """
-    def __init__(self,
-                 in_channels=1,
-                 patch_size=(4,4,4),
-                 volume_size=(64,64,64),
-                 embed_dim=96,
-                 depth=4,        # Transformer 블록 개수
-                 num_heads=4,
-                 mlp_ratio=4.0,
-                 num_classes=3,
-                 dropout=0.0):
-        """
-        Args:
-            in_channels: 입력 채널(=1)
-            patch_size: 패치 사이즈 (d, h, w)
-            volume_size: 전체 볼륨 사이즈
-            embed_dim: 토큰 임베딩 차원
-            depth: Transformer 블록의 개수
-            num_heads: multi-head self-attention의 head 수
-            mlp_ratio: MLP 확장 비율
-            num_classes: 최종 분류 클래스 수
-            dropout: Dropout 비율
-        """
-        super().__init__()
-        self.patch_embed = PatchEmbedding3D(
-            in_channels=in_channels,
-            embed_dim=embed_dim,
-            patch_size=patch_size,
-            volume_size=volume_size
-        )
-        self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
-        self.encoder_blocks = nn.ModuleList([
-            TransformerEncoderBlock(
-                embed_dim=embed_dim, 
-                num_heads=num_heads,
-                mlp_ratio=mlp_ratio,
-                dropout=dropout
-            ) for _ in range(depth)
-        ])
-        self.norm = nn.LayerNorm(embed_dim)
-        self.head = nn.Linear(embed_dim, num_classes)
+        self.conv2 = nn.Conv3d(64, 64, kernel_size=5, stride=2, padding=2)           # 32x32x32
+        self.pool2 = nn.MaxPool3d(kernel_size=2, stride=2)                           # 16x16x16
+
+        self.conv3 = nn.Conv3d(64, 64, kernel_size=7, stride=2, padding=3)           # 8x8x8
+        self.pool3 = nn.MaxPool3d(kernel_size=2, stride=2)                           # 4x4x4
+
+        self.conv4 = nn.Conv3d(64, 64, kernel_size=9, stride=2, padding=4)           # 2x2x2
+        self.pool4 = nn.MaxPool3d(kernel_size=2, stride=2)                           # 1x1x1
+
+        # Fully Connected Layers
+        self.fc1 = nn.Linear(64 * 1 * 1 * 1, 256)
+        self.dropout1 = nn.Dropout(p=dropout_prob)
+        self.fc2 = nn.Linear(256, 100)
+        self.dropout2 = nn.Dropout(p=dropout_prob)
+        self.fc3 = nn.Linear(100, num_classes)
+
+        # BatchNorm for conv layers
+        self.bn1 = nn.BatchNorm3d(64)
+        self.bn2 = nn.BatchNorm3d(64)
+        self.bn3 = nn.BatchNorm3d(64)
+        self.bn4 = nn.BatchNorm3d(64)
 
     def forward(self, x):
-        """
-        x: [B, 1, 64, 64, 64]
-        """
-        B = x.size(0)
-        # 패치 임베딩 + 위치 임베딩
-        x = self.patch_embed(x)  # [B, num_patches, embed_dim]
+        x = F.relu(self.bn1(self.conv1(x)))
+        x = self.pool1(x)
+        
+        x = F.relu(self.bn2(self.conv2(x)))
+        x = self.pool2(x)
+        
+        x = F.relu(self.bn3(self.conv3(x)))
+        x = self.pool3(x)
+        
+        x = F.relu(self.bn4(self.conv4(x)))
+        x = self.pool4(x)
+        
+        x = x.view(x.size(0), -1)  # Flatten
+        x = self.dropout1(F.relu(self.fc1(x)))
+        x = self.dropout2(F.relu(self.fc2(x)))
+        x = self.fc3(x)
+        return x
+    
+class Scratch2dViT(nn.Module):
+    def __init__(self, num_classes=3):
+        super(Scratch2dViT, self).__init__()
+        self.embedding = nn.Linear(64, 3)
+        self.num_classes = num_classes
+        
+        # ViT from scratch: no pretrained weights
+        self.vit = timm.create_model('vit_base_patch16_224', pretrained=False)
+        
+        # Replace the head with custom classifier
+        self.vit.head = nn.Linear(self.vit.head.in_features, self.num_classes)
 
-        # cls_token 추가(분류용 토큰)
-        cls_token = self.cls_token.expand(B, -1, -1)  # [B, 1, embed_dim]
-        x = torch.cat([cls_token, x], dim=1)          # [B, 1 + num_patches, embed_dim]
+    def forward(self, x):
+        x = self.embedding(x)  # [B, T, 64] → [B, T, 3]
+        x = x.squeeze(1)       # [B, 1, 3] → [B, 3] if T=1
+        x = x.permute(0, 3, 1, 2)  # [B, H, W, C] → [B, C, H, W]
+        x = F.interpolate(x, size=(224, 224), mode='bilinear', align_corners=False)
 
-        # Transformer 인코더(여러 블록 통과)
-        for blk in self.encoder_blocks:
-            x = blk(x)
-
-        # 최종 LayerNorm
-        x = self.norm(x)
-        # cls_token만 추출
-        cls_token_final = x[:, 0]  # [B, embed_dim]
-
-        # 최종 분류
-        logits = self.head(cls_token_final)  # [B, num_classes]
-        return logits
+        pred = self.vit(x)  # Directly outputs [B, num_classes]
+        return pred

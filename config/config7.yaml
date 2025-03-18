@@ -1,24 +1,24 @@
 train:
-  batch_size: 256
-  valid_batch_size: 256
-  steps: 2000
+  batch_size: 1
+  valid_batch_size: 1
+  steps: 70000
   learning_rate: 1.0e-4
-  min_lr: 5.0e-5
+  min_lr: 1.0e-5
   gradient_accumulation_steps: 1
-  save_checkpoint_every: 100
+  save_checkpoint_every: 100000
   eval_every: 10              #Not use now(logging per epoch)
 
 model:
-  name: "ViTwith3Dembedding"
+  name: "DivNet3D"
 
 data:
   data_info: "/data/data3/2class_label.csv"
-  data_path: "/data/data3/3D_pooling"
-  data_stat: "Noclean"
+  data_path: "/data/data3/ADDetection_nonlinear"
+  data_stat: "clean"
   num_workers: 6
 
 experiment:
-  seed: 19990830
+  seed: 42
   mixed_precision: "fp16"  # "no" | "fp16" | "bf16"
-  log_dir: "/data/jhbak_exp/logs"
-  run_name: "ViTwith3Dembedding"
+  log_dir: "/data/data3/jhbak_exp/2class"
+  run_name: "DivNet3D"

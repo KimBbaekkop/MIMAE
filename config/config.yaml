@@ -1,7 +1,7 @@
 train:
-  batch_size: 2
-  valid_batch_size: 2
-  steps: 1000000
+  batch_size: 1
+  valid_batch_size: 1
+  steps: 100000
   learning_rate: 1.0e-4
   min_lr: 1.0e-5
   gradient_accumulation_steps: 1
@@ -20,5 +20,5 @@ data:
 experiment:
   seed: 42
   mixed_precision: "fp16"  # "no" | "fp16" | "bf16"
-  log_dir: "/data/data3/jhbak_exp"
-  run_name: "ConvNet3D5_small"
+  log_dir: "/data/data3/jhbak_exp/3class"
+  run_name: "ConvNet3D5"
