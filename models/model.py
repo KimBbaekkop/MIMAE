@@ -1,508 +1,448 @@
-from transformers import AutoFeatureExtractor
-from transformers import AutoConfig, ViTConfig, AutoModelForImageClassification
-from functools import partial
-from itertools import repeat
-import numpy as np
-from transformers import AutoModel, AutoConfig
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import timm
-class ViT3D_CLS_NoPosv2(nn.Module):
-    def __init__(self, in_dim=128, num_tokens=8*8*8, num_layers=6, num_heads=8, hidden_dim=256, dropout=0.1, attn_dropout=0.1):
-        """
-        in_dim: 각 토큰의 차원 (CNN의 채널 수)
-        num_tokens: spatial token의 개수 (8*8*8 = 512)
-        """
-        super(ViT3D_CLS_NoPosv2, self).__init__()
-        self.num_tokens = num_tokens  # 512
-        self.token_dim = in_dim       # 128
-        
-        # learnable CLS token (1, 1, 128)
-        self.cls_token = nn.Parameter(torch.zeros(1, 1, in_dim))
-        nn.init.trunc_normal_(self.cls_token, std=0.02)
-        
-        encoder_layer = nn.TransformerEncoderLayer(d_model=in_dim, nhead=num_heads,
-                                                   dim_feedforward=hidden_dim, dropout=dropout,
-                                                   activation='gelu',
-                                                   batch_first=True)
-        
-        # Fix: Apply attention dropout correctly
-        encoder_layer.self_attn = nn.MultiheadAttention(embed_dim=in_dim, num_heads=num_heads,
-                                                        dropout=attn_dropout, batch_first=True)
-        
-        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-        
-    def forward(self, x):
-        # x: (B, 128, 8, 8, 8)
-        B, C, D, H, W = x.shape
-        # flatten spatial dimensions: (B, 128, 512)
-        tokens = x.view(B, C, D * H * W)
-        # Permute to (B, 512, 128)
-        tokens = tokens.permute(0, 2, 1)
-        
-        # expand CLS token for each batch: (B, 1, 128)
-        cls_tokens = self.cls_token.expand(B, -1, -1)
-        # concatenate CLS token at the beginning: (B, 513, 128)
-        tokens = torch.cat((cls_tokens, tokens), dim=1)
-        
-        # Transformer expects shape (B, S, C)
-        tokens = self.transformer(tokens)
-        
-        # CLS token is the first token
-        cls_output = tokens[:, 0, :]  # (B, 128)
-        return cls_output
+from timm.models.vision_transformer import Block
+from utilities.mae_utils import MRI_PatchEmbed3D, MaskEmbed, ActiveEmbed, get_1d_sincos_pos_embed
+eps = 1e-6
 
-class Feature3DCNN(nn.Module):
-    def __init__(self, in_channels, feature_vector_size=128 * 8 * 8 * 8):
-        super(Feature3DCNN, self).__init__()
-        # Layer 1: 입력 (B, 1, 180, 220, 180) -> (B, 32, 90, 110, 90)
-        self.layer1 = nn.Sequential(
-            nn.Conv3d(in_channels, 32, kernel_size=3, stride=1, padding=1),
-            nn.BatchNorm3d(32),
-            nn.ReLU(),
-            nn.MaxPool3d(kernel_size=2, stride=2)
-        )
-        # Layer 2: (B, 32, 90, 110, 90) -> (B, 64, 45, 55, 45)
-        self.layer2 = nn.Sequential(
-            nn.Conv3d(32, 64, kernel_size=3, stride=1, padding=1),
-            nn.BatchNorm3d(64),
-            nn.ReLU(),
-            nn.MaxPool3d(kernel_size=2, stride=2)
-        )
-        # Layer 3: (B, 64, 45, 55, 45) -> (B, 128, 23, 28, 23) (대략)
-        self.layer3 = nn.Sequential(
-            nn.Conv3d(64, 128, kernel_size=3, stride=1, padding=1),
-            nn.BatchNorm3d(128),
-            nn.ReLU(),
-            nn.MaxPool3d(kernel_size=2, stride=2)
-        )
-        # Adaptive Pooling: feature map을 정육면체 (8, 8, 8)로 강제 조정
-        self.adaptive_pool = nn.AdaptiveAvgPool3d((8, 8, 8))
-        # Spatial positional embedding: (1, 1, 8, 8, 8) shape으로 채널 독립적으로 적용
-        self.pos_embedding = nn.Parameter(torch.zeros(1, 1, 8, 8, 8))
-        nn.init.trunc_normal_(self.pos_embedding, std=0.02)
+class NumericOnlyModel(nn.Module):
+    def __init__(self, num_classes=3, num_numerics=15):
+        super(NumericOnlyModel, self).__init__()
+        self.fc_numeric1 = nn.Linear(num_numerics, 32)
+        self.fc_numeric2 = nn.Linear(32, 64)
+        self.fc_final = nn.Linear(64, num_classes)
         
-        self.feature_vector_size = feature_vector_size
-
-    def forward(self, x):
-        out = self.layer1(x)
-        out = self.layer2(out)
-        out = self.layer3(out)
-        out = self.adaptive_pool(out)  # 결과: (B, 128, 8, 8, 8)
-        # Spatial positional encoding 추가: pos_embedding shape은 (1,1,8,8,8) -> 브로드캐스트
-        out = out + self.pos_embedding
-        # Flatten하여 feature vector로 변환
+    def forward(self, x_img, x_numeric):
+        x = F.relu(self.fc_numeric1(x_numeric))
+        x = F.relu(self.fc_numeric2(x))
+        out = self.fc_final(x)
         return out
 
 
-#CNN + ViT(dropout)
-class CNN_ViT_3D_Classifier_drop(nn.Module):
-    def __init__(self, in_channels=1, num_classes=3, num_vit_layers=4, num_vit_heads=8, 
-                 vit_hidden_dim=256, vit_dropout=0.0, attn_dropout=0.0, classifier_dropout=0.0):
-        super(CNN_ViT_3D_Classifier_drop, self).__init__()
-        
-        self.cnn = Feature3DCNN(in_channels=in_channels)
-        
-        self.vit = ViT3D_CLS_NoPosv2(
-            in_dim=128, num_tokens=8*8*8,
-            num_layers=num_vit_layers,
-            num_heads=num_vit_heads,
-            hidden_dim=vit_hidden_dim,
-            dropout=vit_dropout,  # FFN dropout
-            attn_dropout=attn_dropout  # Attention dropout 추가
-        )
-        
-        # 분류 head: CLS 토큰을 이용해 3-class 예측
-        self.dropout = nn.Dropout(classifier_dropout)  # 분류기 dropout 추가
-        self.classifier = nn.Linear(128, num_classes)
-        
-    def forward(self, x):
-        # CNN: (B, 1, 180, 220, 180) -> (B, 128, 8, 8, 8)
-        features = self.cnn(x)
-        
-        # ViT: CLS 토큰 출력 (B, 128)
-        cls_feature = self.vit(features)
-        
-        # Dropout 적용 후 분류 logits: (B, 3)
-        logits = self.classifier(self.dropout(cls_feature))
-        return logits
+class MultimodalReMasker(nn.Module):
     
-    def add_classifier(self):
-        if self.classifier is None:
-            self.classifier = nn.Linear(128, self.num_classes).to(next(self.parameters()).device)
+    """ Masked Autoencoder with Transformer backbone
+    """
     
-    def classify(self, x):
-        # CNN: (B, 1, 180, 220, 180) -> (B, 128, 8, 8, 8)
-        features = self.cnn(x)
-        
-        # ViT: CLS 토큰 출력 (B, 128)
-        cls_feature = self.vit(features)
-        
-        # Dropout 적용 후 분류 logits: (B, 3)
-        logits = self.classifier(self.dropout(cls_feature))
-        return logits, cls_feature
-    
-
-#only CNN
-class Feature3DCNNCLS(nn.Module):
-    def __init__(self, in_channels=1, num_classes=3, feature_vector_size=128 * 8 * 8 * 8):
-        super(Feature3DCNNCLS, self).__init__()
-        # Layer 1: (B, 1, 64, 64, 64) -> (B, 32, 32, 32, 32)
-        self.layer1 = nn.Sequential(
-            nn.Conv3d(in_channels, 32, kernel_size=3, stride=1, padding=1),
-            nn.BatchNorm3d(32),
-            nn.ReLU(),
-            nn.MaxPool3d(kernel_size=2, stride=2)
-        )
-        # Layer 2: (B, 32, 32, 32, 32) -> (B, 64, 16, 16, 16)
-        self.layer2 = nn.Sequential(
-            nn.Conv3d(32, 64, kernel_size=3, stride=1, padding=1),
-            nn.BatchNorm3d(64),
-            nn.ReLU(),
-            nn.MaxPool3d(kernel_size=2, stride=2)
-        )
-        # Layer 3: (B, 64, 16, 16, 16) -> (B, 128, 8, 8, 8)
-        self.layer3 = nn.Sequential(
-            nn.Conv3d(64, 128, kernel_size=3, stride=1, padding=1),
-            nn.BatchNorm3d(128),
-            nn.ReLU(),
-            nn.MaxPool3d(kernel_size=2, stride=2)
-        )
-        # Adaptive Pooling 유지
-        # self.adaptive_pool = nn.AdaptiveAvgPool3d((8, 8, 8))
-        # Spatial positional embedding 추가
-        self.pos_embedding = nn.Parameter(torch.zeros(1, 1, 8, 8, 8))
-        nn.init.trunc_normal_(self.pos_embedding, std=0.02)
-        
-        # Classifier 추가
-        self.fc = nn.Sequential(
-            nn.Linear(feature_vector_size, 512),
-            nn.ReLU(),
-            nn.Dropout(0.5),
-            nn.Linear(512, num_classes)
-        )
-
-    def forward(self, x):
-        out = self.layer1(x)
-        out = self.layer2(out)
-        out = self.layer3(out)
-        # out = self.adaptive_pool(out)  # 결과: (B, 128, 8, 8, 8)
-        # Spatial positional encoding 추가
-        out = out + self.pos_embedding
-        # Flatten하여 feature vector로 변환
-        out = out.view(out.size(0), -1)  # (B, feature_vector_size)
-        out = self.fc(out)  # (B, num_classes)
-        return out
-
-
-
-class ViTwith3Dembedding(nn.Module):
-    def __init__(self, num_classes=3):
-        super(ViTwith3Dembedding, self).__init__()
-        model_name = "andrei-teodor/vit-base-brain-mri"
-        config = AutoConfig.from_pretrained(model_name)
-        
-        vit = AutoModel.from_pretrained(model_name, config=config)
-
-        # 🔥필요한 모듈만 선택적으로 가져오기🔥
-        self.cls_token = vit.embeddings.cls_token
-        self.position_embeddings = vit.embeddings.position_embeddings
-        self.encoder = vit.encoder
-        
-        del vit  # 나머지 모듈 전부 삭제 (pooler, patch_embeddings 등)
-
-        self.num_classes = num_classes
-        self.classifier = nn.Linear(768, num_classes)
-
-    def forward(self, x):
-        cls_token = self.cls_token.expand(x.size(0), -1, -1)
-        x = x.squeeze()
-        input_with_cls = torch.cat([cls_token, x], dim=1)
-
-        input_with_pos = input_with_cls + self.position_embeddings[:, :input_with_cls.size(1), :]
-
-        encoder_output = self.encoder(input_with_pos)
-        cls_token_output = encoder_output.last_hidden_state[:, 0]
-
-        logits = self.classifier(cls_token_output)
-        return logits
-
-    
-# 3D pooling feature to pretrained ViT
-class Pretrained2dViT(nn.Module):
-    def __init__(self, num_classes=3):
-        super(Pretrained2dViT, self).__init__()
-        model_name = "andrei-teodor/vit-base-brain-mri"
-        self.embedding = nn.Linear(64, 3)
-        config = AutoConfig.from_pretrained(model_name)
-        self.vit = AutoModel.from_pretrained(model_name, config=config)
-        self.num_classes = num_classes
-        self.classifier = nn.Linear(768, self.num_classes)
-        
-    def forward(self, x):
-        x = self.embedding(x)
-        x = x.squeeze(1)
-        x = x.permute(0, 3, 1, 2)
-        x = F.interpolate(x, size=(224, 224), mode='bilinear', align_corners=False)
-        
-        vit_output = self.vit(x)  # vit_output is a BaseModelOutputWithPooling
-        
-        # Extract the correct tensor before passing to classifier
-        if vit_output.pooler_output is not None:
-            x = vit_output.pooler_output  # Recommended for classification
-        else:
-            x = vit_output.last_hidden_state[:, 0, :]  # Use CLS token if pooler_output is None
-        
-        pred = self.classifier(x)
-        return pred
-    
-class Custom3DCNN(nn.Module):
-    def __init__(self):
-        super(Custom3DCNN, self).__init__()
-        
-        self.conv1 = nn.Conv3d(1, 64, kernel_size=3, stride=1)
-        self.bn1 = nn.BatchNorm3d(64)
-        self.relu1 = nn.ReLU()
-        self.maxpool1 = nn.MaxPool3d(kernel_size=2, stride=2)
-        
-        self.conv2 = nn.Conv3d(64, 64, kernel_size=5, stride=1)
-        self.bn2 = nn.BatchNorm3d(64)
-        self.relu2 = nn.ReLU()
-        self.maxpool2 = nn.MaxPool3d(kernel_size=2, stride=3)
-        
-        self.conv3 = nn.Conv3d(64, 64, kernel_size=7, stride=1)
-        self.bn3 = nn.BatchNorm3d(64)
-        self.relu3 = nn.ReLU()
-        
-        self.fc1 = nn.Linear(1728, 864)
-        self.dropout1 = nn.Dropout(p=0.5)
-        self.fc2 = nn.Linear(864, 100)
-        self.dropout2 = nn.Dropout(p=0.5)
-        self.fc3 = nn.Linear(100, 3)
-        self.softmax = nn.Softmax(dim=1)
-
-    def forward(self, x):
-        out = self.maxpool1(self.relu1(self.bn1(self.conv1(x))))
-        out = self.maxpool2(self.relu2(self.bn2(self.conv2(out))))
-        out = self.relu3(self.bn3(self.conv3(out)))
-        
-        out = out.view(-1, 64*3*3*3)
-        out = self.dropout1(self.fc1(out))
-        out = self.dropout2(self.fc2(out))
-        out = self.softmax(self.fc3(out))
-        
-        return out
-    
-
-class ConvNet3D4(nn.Module):
-    """Shallow 3D CNN Model with 4 Conv-BN-MaxPool-LeakyReLU-Dropout blocks"""
-    def __init__(self, num_classes=2):
-        super(ConvNet3D4, self).__init__()
-        self.conv1 = nn.Conv3d(1, 128, kernel_size=3, stride=1, padding=1, bias=False)
-        self.bn1 = nn.InstanceNorm3d(128)
-        self.pool1 = nn.MaxPool3d(3, stride=3)
-        
-        self.conv2 = nn.Conv3d(128, 192, kernel_size=3, stride=1, padding=1, bias=False)
-        self.bn2 = nn.InstanceNorm3d(192)
-        self.pool2 = nn.MaxPool3d(3, stride=3)
-        
-        self.conv3 = nn.Conv3d(192, 256, kernel_size=3, stride=1, padding=1, bias=False)
-        self.bn3 = nn.InstanceNorm3d(256)
-        self.pool3 = nn.MaxPool3d(3, stride=3)
-        
-        self.conv4 = nn.Conv3d(256, 512, kernel_size=3, stride=1, padding=1, bias=False)
-        self.bn4 = nn.InstanceNorm3d(512)
-        self.pool4 = nn.MaxPool3d(3, stride=3)
-        
-        self.fc1 = nn.Linear(512 * 2 * 2 * 2, 512)  # Adjusted for correct flattening
-        self.fc2 = nn.Linear(512, num_classes)  # Adjusted for correct flattening
-        self.dropout = nn.Dropout3d(0.4)
-    
-    def forward(self, x):
-        x = self.dropout(F.leaky_relu(self.pool1(self.bn1(self.conv1(x))), negative_slope=0.2))
-        x = self.dropout(F.leaky_relu(self.pool2(self.bn2(self.conv2(x))), negative_slope=0.2))
-        x = self.dropout(F.leaky_relu(self.pool3(self.bn3(self.conv3(x))), negative_slope=0.2))
-        x = self.dropout(F.leaky_relu(self.pool4(self.bn4(self.conv4(x))), negative_slope=0.2))
-        x = torch.flatten(x, 1)
-        x = self.fc2(self.fc1(x))
-        return x
-
-class ConvNet3D5(nn.Module):
-    """3D CNN Model with (2,2,2) before FC layers"""
-    def __init__(self, num_classes=3):
-        super(ConvNet3D5, self).__init__()
-        self.conv1 = nn.Conv3d(1, 64, kernel_size=3, stride=1, padding=1, bias=False)
-        self.bn1 = nn.InstanceNorm3d(64)
-        self.pool1 = nn.MaxPool3d(3, stride=3)  # (64 → 32)
-
-        self.conv2 = nn.Conv3d(64, 128, kernel_size=3, stride=1, padding=1, bias=False)
-        self.bn2 = nn.InstanceNorm3d(128)
-        self.pool2 = nn.MaxPool3d(3, stride=3)  # (32 → 16)
-
-        self.conv3 = nn.Conv3d(128, 192, kernel_size=3, stride=1, padding=1, bias=False)
-        self.bn3 = nn.InstanceNorm3d(192)
-        self.pool3 = nn.MaxPool3d(3, stride=3)  # (16 → 8)
-        
-        self.fc1 = nn.Linear(192 * 2 * 2 * 2, 512)  # (256 * 2 * 2 * 2 = 2048)
-        self.fc2 = nn.Linear(512, num_classes)
-        self.dropout = nn.Dropout3d(0.4)
-
-    def forward(self, x):
-        x = self.dropout(F.leaky_relu(self.pool1(self.bn1(self.conv1(x))), negative_slope=0.2))
-        x = self.dropout(F.leaky_relu(self.pool2(self.bn2(self.conv2(x))), negative_slope=0.2))
-        x = self.dropout(F.leaky_relu(self.pool3(self.bn3(self.conv3(x))), negative_slope=0.2))
-        # x = self.dropout(F.leaky_relu(self.pool4(self.bn4(self.conv4(x))), negative_slope=0.2))
-        x = torch.flatten(x, 1)  # (2,2,2)에서 Flatten
-        x = self.fc2(self.fc1(x))
-        return x
-
-class FeatureExtractor(nn.Module):
-    def __init__(self, model):
+    def __init__(self, rec_len=16, embed_dim=64, depth=4, num_heads=4,
+        decoder_embed_dim=64, decoder_depth=2, decoder_num_heads=4,
+        mlp_ratio=4., patch_size=5, img_input_size=60, norm_layer=nn.LayerNorm, norm_field_loss=False, encode_func='linear'):
         super().__init__()
-        self.model = model
-        self.features = None
 
-        # Hook을 설정하여 fc1의 출력을 저장
-        def hook_fn(module, input, output):
-            self.features = output.clone().detach()
-
-        self.model.fc1.register_forward_hook(hook_fn)
-
-    def forward(self, x):
-        _ = self.model(x)  # 모델을 실행하면 fc1 feature가 hook에 저장됨
-        return self.features  # fc1 feature 반환
-
-from torch.autograd import Function
-
-class GradientReversalFunction(Function):
-    @staticmethod
-    def forward(ctx, x, lambd):
-        ctx.lambd = lambd
-        return x.view_as(x)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        return grad_output.neg() * ctx.lambd, None
-
-def grad_reverse(x, lambd=1.0):
-    return GradientReversalFunction.apply(x, lambd)
-
-class ConvNet3D5_DANN(nn.Module):
-    """3D CNN Model with Domain-Adversarial Training"""
-    def __init__(self, num_classes=3, num_domains=8):
-        super(ConvNet3D5_DANN, self).__init__()
+        # --------------------------------------------------------------------------
+        # MAE encoder specifics
         
-        # Feature Extractor (기존 ConvNet3D5)
-        self.conv1 = nn.Conv3d(1, 64, kernel_size=3, stride=1, padding=1, bias=False)
-        self.bn1 = nn.InstanceNorm3d(64)
-        self.pool1 = nn.MaxPool3d(3, stride=3)
-
-        self.conv2 = nn.Conv3d(64, 128, kernel_size=3, stride=1, padding=1, bias=False)
-        self.bn2 = nn.InstanceNorm3d(128)
-        self.pool2 = nn.MaxPool3d(3, stride=3)
-
-        self.conv3 = nn.Conv3d(128, 192, kernel_size=3, stride=1, padding=1, bias=False)
-        self.bn3 = nn.InstanceNorm3d(192)
-        self.pool3 = nn.MaxPool3d(3, stride=3)
-
-        self.dropout = nn.Dropout3d(0.4)
-        self.feature_dim = 192 * 2 * 2 * 2  # Flatten 할 때의 feature 크기
+        self.patch_embed = MRI_PatchEmbed3D(patch_size, embed_dim)
+        if encode_func == 'active':
+            self.mask_embed = ActiveEmbed(rec_len, embed_dim)
+        else:
+            self.mask_embed = MaskEmbed(rec_len, embed_dim)
         
-        # Classifier (기존 FC layer)
-        self.fc1 = nn.Linear(self.feature_dim, 512)
-        self.fc2 = nn.Linear(512, num_classes)
+        self.rec_len = rec_len
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
+        self.tab_pos_embed = nn.Parameter(torch.zeros(1, rec_len, embed_dim), requires_grad=False) 
+        self.img_pos_embed = nn.Parameter(torch.zeros(1, (img_input_size // patch_size) ** 3 + 1, embed_dim), requires_grad=False) 
+        self.type_embed = nn.Embedding(3, embed_dim)
 
-        # Domain Classifier 추가
-        self.domain_classifier = nn.Sequential(
-            nn.Linear(self.feature_dim, 512),
-            nn.ReLU(),
-            nn.Linear(512, num_domains)  # 두 개의 도메인 (e.g., subject A, subject B)
-        )
+        self.blocks = nn.ModuleList([
+            Block(embed_dim, num_heads, mlp_ratio, qkv_bias=True, norm_layer=norm_layer)
+            for i in range(depth)])
+        self.norm = norm_layer(embed_dim)
 
-    def forward(self, x, lambd=1.0):
-        # Feature Extractor 부분
-        x = self.dropout(F.leaky_relu(self.pool1(self.bn1(self.conv1(x))), negative_slope=0.2))
-        x = self.dropout(F.leaky_relu(self.pool2(self.bn2(self.conv2(x))), negative_slope=0.2))
-        x = self.dropout(F.leaky_relu(self.pool3(self.bn3(self.conv3(x))), negative_slope=0.2))
+
+        # --------------------------------------------------------------------------
+
+        # --------------------------------------------------------------------------
+        # MAE decoder specifics
+        self.decoder_embed = nn.Linear(embed_dim, decoder_embed_dim, bias=True)
+
+        self.mask_token = nn.Parameter(torch.zeros(1, 1, decoder_embed_dim))
+
+        self.decoder_tab_pos_embed = nn.Parameter(torch.zeros(1, rec_len, decoder_embed_dim), requires_grad=False)  # fixed sin-cos embedding
+        self.decoder_img_pos_embed = nn.Parameter(torch.zeros(1, (img_input_size // patch_size) ** 3 + 1, decoder_embed_dim), requires_grad=False)
+
+        self.decoder_blocks = nn.ModuleList([
+            Block(decoder_embed_dim, decoder_num_heads, mlp_ratio, qkv_bias=True, norm_layer=norm_layer)
+            for i in range(decoder_depth)])
+
+        self.decoder_norm = norm_layer(decoder_embed_dim)
+        self.decoder_pred = nn.Linear(decoder_embed_dim, 1, bias=True)  # decoder to patch
         
-        x = torch.flatten(x, 1)  # Flatten
+        # --------------------------------------------------------------------------
+
+        self.norm_field_loss = norm_field_loss
+        self.initialize_weights()
+
+
+    def initialize_weights(self):
         
-        # Classification 예측
-        class_output = self.fc2(self.fc1(x))
+        # initialization
+        # initialize (and freeze) pos_embed by sin-cos embedding
+        img_pos_embed = get_1d_sincos_pos_embed(self.img_pos_embed.shape[-1], self.img_pos_embed.shape[-2] - 1, cls_token=True)
+        self.img_pos_embed.data.copy_(torch.from_numpy(img_pos_embed).float().unsqueeze(0))
 
-        # Domain Classifier 예측 (GRL 적용)
-        # domain_input = grad_reverse(x, lambd)
-        domain_output = self.domain_classifier(x)
+        tab_pos_embed = get_1d_sincos_pos_embed(self.tab_pos_embed.shape[-1], self.tab_pos_embed.shape[-2], cls_token=False)
+        self.tab_pos_embed.data.copy_(torch.from_numpy(tab_pos_embed).float().unsqueeze(0))
 
-        return class_output, domain_output
+        decoder_img_pos_embed = get_1d_sincos_pos_embed(self.decoder_img_pos_embed.shape[-1], self.decoder_img_pos_embed.shape[-2] - 1, cls_token=True)
+        self.decoder_img_pos_embed.data.copy_(torch.from_numpy(decoder_img_pos_embed).float().unsqueeze(0))
 
-class DivNet3D(nn.Module):
-    def __init__(self, in_channels=1, num_classes=3, dropout_prob=0.5):
-        super(DivNet3D, self).__init__()
+        decoder_tab_pos_embed = get_1d_sincos_pos_embed(self.decoder_tab_pos_embed.shape[-1], self.decoder_tab_pos_embed.shape[-2], cls_token=False)
+        self.decoder_tab_pos_embed.data.copy_(torch.from_numpy(decoder_tab_pos_embed).float().unsqueeze(0))
+
+        # initialize patch_embed like nn.Linear (instead of nn.Conv2d)
+        w = self.mask_embed.proj.weight.data
+        torch.nn.init.xavier_uniform_(w.view([w.shape[0], -1]))
+
+        # timm's trunc_normal_(std=.02) is effectively normal_(std=0.02) as cutoff is too big (2.)
+        torch.nn.init.normal_(self.cls_token, std=.02)
+        torch.nn.init.normal_(self.mask_token, std=.02)
+
+        # initialize nn.Linear and nn.LayerNorm
+        self.apply(self._init_weights)
+
+
+    def _init_weights(self, m):
+        if isinstance(m, nn.Linear):
+            # we use xavier_uniform following official JAX ViT:
+            torch.nn.init.xavier_uniform_(m.weight)
+            if isinstance(m, nn.Linear) and m.bias is not None:
+                nn.init.constant_(m.bias, 0)
+        elif isinstance(m, nn.LayerNorm):
+            nn.init.constant_(m.bias, 0)
+            nn.init.constant_(m.weight, 1.0)
+
+
+    def random_masking(self, x, m, mask_ratio, mode):
+        """
+        Perform per-sample random masking by per-sample shuffling.
+        Per-sample shuffling is done by argsort random noise.
+        x: [N, L, D], sequence
+        """
+        N, L, D = x.shape  # batch, length, dim
+        if mode != 'inf':
+            len_keep = int(L * (1 - mask_ratio))
+        else:
+            len_keep = int(torch.min(torch.sum(m, dim=1)))
+
+        noise = torch.rand(N, L, device=x.device)  # noise in [0, 1]
+        noise[m < eps] = 1
+
+        # sort noise for each sample
+        ids_shuffle = torch.argsort(noise, dim=1)  # ascend: small is keep, large is remove
+        ids_restore = torch.argsort(ids_shuffle, dim=1)
+
+        # keep the first subset
+        ids_keep = ids_shuffle[:, :len_keep]
+
+        x_masked = torch.gather(x, dim=1, index=ids_keep.unsqueeze(-1).repeat(1, 1, D))
         
-        # Convolutional Layers (Diverging filter sizes and strides)
-        self.conv1 = nn.Conv3d(in_channels, 64, kernel_size=3, stride=1, padding=1)  # 64x64x64
-        self.pool1 = nn.MaxPool3d(kernel_size=2, stride=1)                           # 63x63x63
+        # generate the binary mask: 0 is keep, 1 is remove
+        mask = torch.ones([N, L], device=x.device)
+        mask[:, :len_keep] = 0
+        # unshuffle to get the binary mask
+        mask = torch.gather(mask, dim=1, index=ids_restore)
+        nask = torch.ones([N, L], device=x.device) - mask
 
-        self.conv2 = nn.Conv3d(64, 64, kernel_size=5, stride=2, padding=2)           # 32x32x32
-        self.pool2 = nn.MaxPool3d(kernel_size=2, stride=2)                           # 16x16x16
+        if self.training:
+            mask[m < eps] = 0
 
-        self.conv3 = nn.Conv3d(64, 64, kernel_size=7, stride=2, padding=3)           # 8x8x8
-        self.pool3 = nn.MaxPool3d(kernel_size=2, stride=2)                           # 4x4x4
+        return x_masked, mask, nask, ids_restore
 
-        self.conv4 = nn.Conv3d(64, 64, kernel_size=9, stride=2, padding=4)           # 2x2x2
-        self.pool4 = nn.MaxPool3d(kernel_size=2, stride=2)                           # 1x1x1
 
-        # Fully Connected Layers
-        self.fc1 = nn.Linear(64 * 1 * 1 * 1, 256)
-        self.dropout1 = nn.Dropout(p=dropout_prob)
-        self.fc2 = nn.Linear(256, 100)
-        self.dropout2 = nn.Dropout(p=dropout_prob)
-        self.fc3 = nn.Linear(100, num_classes)
-
-        # BatchNorm for conv layers
-        self.bn1 = nn.BatchNorm3d(64)
-        self.bn2 = nn.BatchNorm3d(64)
-        self.bn3 = nn.BatchNorm3d(64)
-        self.bn4 = nn.BatchNorm3d(64)
-
-    def forward(self, x):
-        x = F.relu(self.bn1(self.conv1(x)))
-        x = self.pool1(x)
+    def forward_encoder(self, img, x, m, mask_ratio=0.5, mode='train'):
         
-        x = F.relu(self.bn2(self.conv2(x)))
-        x = self.pool2(x)
+        # embed image patches
+        img = self.patch_embed(img)
+
+        img = img + self.img_pos_embed[:, 1:, :]
+
+        # embed patches
+        x = self.mask_embed(x) # B, rec_len, D (cls_token added) 
+
+        # add pos embed w/o cls token
+        x = x + self.tab_pos_embed
+
+        # masking: length -> length * mask_ratio
+        x, mask, nask, ids_restore = self.random_masking(x, m, mask_ratio, mode)
+        x_len = x.shape[1]
+        type_ids = torch.tensor([0] + [1]*img.shape[1] + [2]*x.shape[1], device=x.device)
+        type_embed = self.type_embed(type_ids).unsqueeze(0).expand(x.shape[0], -1, -1)
+
+        # append cls token
+        cls_token = self.cls_token + self.img_pos_embed[:, :1, :]
+        cls_tokens = cls_token.expand(x.shape[0], -1, -1)
+        x = torch.cat((cls_tokens, img, x), dim=1)
+        x = x + type_embed
+
+        # apply Transformer blocks
+        for blk in self.blocks:
+            x = blk(x)
+
+        x = self.norm(x)
+
+        return x, mask, nask, ids_restore, x_len
+
+
+    def forward_decoder(self, x, ids_restore, x_len):
         
-        x = F.relu(self.bn3(self.conv3(x)))
-        x = self.pool3(x)
+        # embed tokens
+        x = self.decoder_embed(x)
+
+        # append mask tokens to sequence
+        mask_tokens = self.mask_token.repeat(x.shape[0], ids_restore.shape[1] - x_len, 1)
+
+        x_ = torch.cat([x[:, -x_len:, :], mask_tokens], dim=1)  # no cls token
+        x_ = torch.gather(x_, dim=1, index=ids_restore.unsqueeze(-1).repeat(1, 1, x.shape[2]))  # unshuffle
+
+        x = torch.cat([x[:, :-x_len, :], x_], dim=1)  # append cls token
+        decoder_pos_embed = torch.cat((self.decoder_img_pos_embed, self.decoder_tab_pos_embed), dim=1)
+
+        x = x + decoder_pos_embed
         
-        x = F.relu(self.bn4(self.conv4(x)))
-        x = self.pool4(x)
+        attn_weights = []
+
+        # apply Transformer blocks
+        for blk in self.decoder_blocks:
+            x = blk(x)
+            if not self.training:
+               attn_weights.append(blk.attn.last_attn) 
+        x = self.decoder_norm(x)
+
+        # predictor projection
+        x = torch.tanh(self.decoder_pred(x))/2 + 0.5
+
+        # remove cls token
+        x = x[:, -self.rec_len:, :]
+
+        return x, attn_weights
+
+
+    def forward_loss(self, data, pred, mask, nask):
+        """
+        data: [N, 1, L]
+        pred: [N, L]
+        mask: [N, L], 0 is keep, 1 is remove, 
+        """
+        target = data.squeeze(dim=1)
+        if self.norm_field_loss:
+            mean = target.mean(dim=-1, keepdim=True)
+            var = target.var(dim=-1, keepdim=True)
+            target = (target - mean) / (var + eps)**.5
         
-        x = x.view(x.size(0), -1)  # Flatten
-        x = self.dropout1(F.relu(self.fc1(x)))
-        x = self.dropout2(F.relu(self.fc2(x)))
-        x = self.fc3(x)
-        return x
+        # mean loss on removed patches
+        loss = (pred.squeeze(dim=2) - target) ** 2
+        loss = (loss * mask).sum() / mask.sum()  + (loss * nask).sum() / nask.sum()
+        
+        return loss
+
+
+    def forward(self, img, data, miss_idx, mask_ratio=0.5, mode='train'):
+        latent, mask, nask, ids_restore, x_len = self.forward_encoder(img, data, miss_idx, mask_ratio, mode)
+        pred, attn_weights = self.forward_decoder(latent, ids_restore, x_len) 
+        loss = self.forward_loss(data, pred, mask, nask)
+        return loss, pred, mask, nask, attn_weights
+
+
+class MaskedAutoencoder(nn.Module):
     
-class Scratch2dViT(nn.Module):
-    def __init__(self, num_classes=3):
-        super(Scratch2dViT, self).__init__()
-        self.embedding = nn.Linear(64, 3)
-        self.num_classes = num_classes
-        
-        # ViT from scratch: no pretrained weights
-        self.vit = timm.create_model('vit_base_patch16_224', pretrained=False)
-        
-        # Replace the head with custom classifier
-        self.vit.head = nn.Linear(self.vit.head.in_features, self.num_classes)
+    """ Masked Autoencoder with Transformer backbone
+    """
+    
+    def __init__(self, rec_len=16, embed_dim=64, depth=4, num_heads=4,
+        decoder_embed_dim=64, decoder_depth=2, decoder_num_heads=4,
+        mlp_ratio=4., norm_layer=nn.LayerNorm, norm_field_loss=False, encode_func='linear'):
+        super().__init__()
 
-    def forward(self, x):
-        x = self.embedding(x)  # [B, T, 64] → [B, T, 3]
-        x = x.squeeze(1)       # [B, 1, 3] → [B, 3] if T=1
-        x = x.permute(0, 3, 1, 2)  # [B, H, W, C] → [B, C, H, W]
-        x = F.interpolate(x, size=(224, 224), mode='bilinear', align_corners=False)
+        # --------------------------------------------------------------------------
+        # MAE encoder specifics
+        
+        if encode_func == 'active':
+            self.mask_embed = ActiveEmbed(rec_len, embed_dim)
+        else:
+            self.mask_embed = MaskEmbed(rec_len, embed_dim)
+        
+        self.rec_len = rec_len
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
+        self.pos_embed = nn.Parameter(torch.zeros(1, rec_len + 1, embed_dim), requires_grad=False)  
+        self.type_embed = nn.Embedding(3, embed_dim)
+        
+        self.blocks = nn.ModuleList([
+            Block(embed_dim, num_heads, mlp_ratio, qkv_bias=True, norm_layer=norm_layer)
+            for i in range(depth)])
+        self.norm = norm_layer(embed_dim)
 
-        pred = self.vit(x)  # Directly outputs [B, num_classes]
-        return pred
+
+        # --------------------------------------------------------------------------
+
+        # --------------------------------------------------------------------------
+        # MAE decoder specifics
+        self.decoder_embed = nn.Linear(embed_dim, decoder_embed_dim, bias=True)
+
+        self.mask_token = nn.Parameter(torch.zeros(1, 1, decoder_embed_dim))
+
+        self.decoder_pos_embed = nn.Parameter(torch.zeros(1, rec_len + 1, decoder_embed_dim), requires_grad=False)  # fixed sin-cos embedding
+
+        self.decoder_blocks = nn.ModuleList([
+            Block(decoder_embed_dim, decoder_num_heads, mlp_ratio, qkv_bias=True, norm_layer=norm_layer)
+            for i in range(decoder_depth)])
+
+        self.decoder_norm = norm_layer(decoder_embed_dim)
+        self.decoder_pred = nn.Linear(decoder_embed_dim, 1, bias=True)  # decoder to patch
+        
+        # --------------------------------------------------------------------------
+
+        self.norm_field_loss = norm_field_loss
+        self.initialize_weights()
+
+
+    def initialize_weights(self):
+        
+        # initialize (and freeze) pos_embed by sin-cos embedding
+        pos_embed = get_1d_sincos_pos_embed(self.pos_embed.shape[-1], self.mask_embed.rec_len, cls_token=True)
+        self.pos_embed.data.copy_(torch.from_numpy(pos_embed).float().unsqueeze(0))
+
+        decoder_pos_embed = get_1d_sincos_pos_embed(self.decoder_pos_embed.shape[-1], self.mask_embed.rec_len, cls_token=True)
+        self.decoder_pos_embed.data.copy_(torch.from_numpy(decoder_pos_embed).float().unsqueeze(0))
+
+        # initialize patch_embed like nn.Linear (instead of nn.Conv2d)
+        w = self.mask_embed.proj.weight.data
+        torch.nn.init.xavier_uniform_(w.view([w.shape[0], -1]))
+
+        # timm's trunc_normal_(std=.02) is effectively normal_(std=0.02) as cutoff is too big (2.)
+        torch.nn.init.normal_(self.cls_token, std=.02)
+        torch.nn.init.normal_(self.mask_token, std=.02)
+
+        # initialize nn.Linear and nn.LayerNorm
+        self.apply(self._init_weights)
+
+
+    def _init_weights(self, m):
+        if isinstance(m, nn.Linear):
+            # we use xavier_uniform following official JAX ViT:
+            torch.nn.init.xavier_uniform_(m.weight)
+            if isinstance(m, nn.Linear) and m.bias is not None:
+                nn.init.constant_(m.bias, 0)
+        elif isinstance(m, nn.LayerNorm):
+            nn.init.constant_(m.bias, 0)
+            nn.init.constant_(m.weight, 1.0)
+
+
+    def random_masking(self, x, m, mask_ratio, mode):
+        """
+        Perform per-sample random masking by per-sample shuffling.
+        Per-sample shuffling is done by argsort random noise.
+        x: [N, L, D], sequence
+        """
+        N, L, D = x.shape  # batch, length, dim
+        if mode != 'inf':
+            len_keep = int(L * (1 - mask_ratio))
+        else:
+            len_keep = int(torch.min(torch.sum(m, dim=1)))
+
+        noise = torch.rand(N, L, device=x.device)  # noise in [0, 1]
+        noise[m < eps] = 1
+
+        # sort noise for each sample
+        ids_shuffle = torch.argsort(noise, dim=1)  # ascend: small is keep, large is remove
+        ids_restore = torch.argsort(ids_shuffle, dim=1)
+
+        # keep the first subset
+        ids_keep = ids_shuffle[:, :len_keep]
+
+        x_masked = torch.gather(x, dim=1, index=ids_keep.unsqueeze(-1).repeat(1, 1, D))
+        
+        # generate the binary mask: 0 is keep, 1 is remove
+        mask = torch.ones([N, L], device=x.device)
+        mask[:, :len_keep] = 0
+        # unshuffle to get the binary mask
+        mask = torch.gather(mask, dim=1, index=ids_restore)
+        nask = torch.ones([N, L], device=x.device) - mask
+
+        if self.training:
+            mask[m < eps] = 0
+
+        return x_masked, mask, nask, ids_restore
+
+
+    def forward_encoder(self, x, m, mask_ratio=0.5, mode='train'):
+        
+        # embed patches
+        x = self.mask_embed(x) # B, rec_len, D (cls_token added) 
+
+        # add pos embed w/o cls token
+        x = x + self.pos_embed[:, 1:, :]    
+
+        # masking: length -> length * mask_ratio
+        x, mask, nask, ids_restore = self.random_masking(x, m, mask_ratio, mode)
+
+        # append cls token
+        cls_token = self.cls_token + self.pos_embed[:, :1, :]
+        cls_tokens = cls_token.expand(x.shape[0], -1, -1)
+        x = torch.cat((cls_tokens, x), dim=1)
+
+        # apply Transformer blocks
+        for blk in self.blocks:
+            x = blk(x)
+
+        x = self.norm(x)
+
+        return x, mask, nask, ids_restore
+
+
+    def forward_decoder(self, x, ids_restore):
+        
+        # embed tokens
+        x = self.decoder_embed(x)
+
+        # append mask tokens to sequence
+        mask_tokens = self.mask_token.repeat(x.shape[0], ids_restore.shape[1] + 1 - x.shape[1], 1)
+
+        x_ = torch.cat([x[:, 1:, :], mask_tokens], dim=1)  # no cls token
+        x_ = torch.gather(x_, dim=1, index=ids_restore.unsqueeze(-1).repeat(1, 1, x.shape[2]))  # unshuffle
+
+        x = torch.cat([x[:, :1, :], x_], dim=1)  # append cls token
+
+        # add pos embed
+        x = x + self.decoder_pos_embed
+
+        # apply Transformer blocks
+        for blk in self.decoder_blocks:
+            x = blk(x)
+        x = self.decoder_norm(x)
+
+        # predictor projection
+        x = torch.tanh(self.decoder_pred(x))/2 + 0.5
+
+        # remove cls token
+        x = x[:, 1:, :]
+    
+        return x
+
+
+    def forward_loss(self, data, pred, mask, nask):
+        """
+        data: [N, 1, L]
+        pred: [N, L]
+        mask: [N, L], 0 is keep, 1 is remove, 
+        """
+        # target = self.patchify(data)
+        target = data.squeeze(dim=1)
+        if self.norm_field_loss:
+            mean = target.mean(dim=-1, keepdim=True)
+            var = target.var(dim=-1, keepdim=True)
+            target = (target - mean) / (var + eps)**.5
+        
+        # mean loss on removed patches
+        loss = (pred.squeeze(dim=2) - target) ** 2
+        loss = (loss * mask).sum() / mask.sum()  + (loss * nask).sum() / nask.sum()
+        
+        return loss
+
+
+    def forward(self, data, miss_idx, mask_ratio=0.5, mode='train'):
+        latent, mask, nask, ids_restore = self.forward_encoder(data, miss_idx, mask_ratio, mode)
+        pred = self.forward_decoder(latent, ids_restore) 
+        loss = self.forward_loss(data, pred, mask, nask)
+        return loss, pred, mask, nask
+    

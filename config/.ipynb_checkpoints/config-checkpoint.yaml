@@ -1,7 +1,7 @@
 train:
-  batch_size: 16
-  valid_batch_size: 16
-  steps: 70000
+  batch_size: 4
+  valid_batch_size: 64
+  steps: 100000
   learning_rate: 1.0e-4
   min_lr: 1.0e-5
   gradient_accumulation_steps: 1
@@ -9,16 +9,16 @@ train:
   eval_every: 10              #Not use now(logging per epoch)
 
 model:
-  name: "Scratch2dViT"
+  name: "NumericOnlyModel"
 
 data:
-  data_info: "/data/data3/2class_label.csv"
+  data_info: "/jhbak/temp/total_matched_adni_instances.csv"
   data_path: "/data/data3/ADDetection_nonlinear"
-  data_stat: "clean"
+  data_stat: "Noclean"
   num_workers: 6
 
 experiment:
   seed: 42
   mixed_precision: "fp16"  # "no" | "fp16" | "bf16"
-  log_dir: "/data/data3/jhbak_exp/2class"
-  run_name: "Scratch2dViT"
+  log_dir: "/data/data3/jhbak_exp/info"
+  run_name: "NumericOnlyModel_withoutmPACC"

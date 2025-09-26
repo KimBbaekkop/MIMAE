@@ -1,0 +1,22 @@
+train:
+  batch_size: 4
+  valid_batch_size: 4
+  steps: 676200
+  learning_rate: 1.0e-4
+  min_lr: 1.0e-4
+  gradient_accumulation_steps: 1
+  save_checkpoint_every: 1127
+
+model:
+  name: "MaskedAutoencoder"
+
+data:
+  data_info: "/data/data3/total_matched_adni_instances.csv"
+  data_path: "/data/data3/ADDetection_nonlinear"
+  num_workers: 6
+
+experiment:
+  seed: 42
+  mixed_precision: "fp16"  # "no" | "fp16" | "bf16"
+  log_dir: "/data/data3/mskim_exp"
+  run_name: "last16-r"
